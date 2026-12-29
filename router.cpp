@@ -1,6 +1,7 @@
 // Forwards each request to one of 4 simulated LLM workers. The POLICY
 // environment variable decides how the worker is picked.
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +29,7 @@ const int ROUTER_PORT = 8000;
 const int CONNECT_TIMEOUT_SECONDS = 1;
 const int READ_TIMEOUT_SECONDS = 30;
 const int WRITE_TIMEOUT_SECONDS = 60;
+const int HEALTH_CHECK_SECONDS = 1;
 
 // Each request holds one thread until its worker answers, so this must be larger
 // than the load test's concurrency.
@@ -48,6 +51,9 @@ const double DECODE_MS_PER_TOKEN = std::stod(env_or("DECODE_MS_PER_TOKEN", "10")
 
 // What the router knows about one worker.
 struct Worker {
+    // Set to false when a request fails, and back to true when /health passes.
+    bool up = true;
+
     int requests_sent = 0;
 
     // Estimated time for all requests sent but not finished. Whole milliseconds,
@@ -132,17 +138,26 @@ double uncached_ms(const Worker& worker, const std::vector<size_t>& hashes, int 
     return (prompt_tokens - cached_tokens) * PREFILL_MS_PER_TOKEN;
 }
 
-int pick_round_robin() {
+// Each pick function gets `allowed`, which says which workers it may pick.
+// choose_worker() makes sure at least one is allowed.
+
+int pick_round_robin(const std::vector<bool>& allowed) {
+    while (!allowed[next_worker]) {
+        next_worker = (next_worker + 1) % NUM_WORKERS;
+    }
     int worker = next_worker;
     next_worker = (next_worker + 1) % NUM_WORKERS;
     return worker;
 }
 
 // Pick the worker with the least pending work. The lowest number wins a tie.
-int pick_least_loaded() {
-    int best = 0;
-    for (int i = 1; i < NUM_WORKERS; i++) {
-        if (workers[i].pending_ms < workers[best].pending_ms) {
+int pick_least_loaded(const std::vector<bool>& allowed) {
+    int best = -1;
+    for (int i = 0; i < NUM_WORKERS; i++) {
+        if (!allowed[i]) {
+            continue;
+        }
+        if (best == -1 || workers[i].pending_ms < workers[best].pending_ms) {
             best = i;
         }
     }
@@ -150,28 +165,42 @@ int pick_least_loaded() {
 }
 
 // Pick the worker with the lowest pending work + time for uncached tokens.
-int pick_cache_aware(const std::vector<size_t>& /*hashes*/, int /*prompt_tokens*/) {
+// Skip any worker i where allowed[i] is false.
+int pick_cache_aware(const std::vector<size_t>& /*hashes*/, int /*prompt_tokens*/,
+                     const std::vector<bool>& /*allowed*/) {
     // TODO: Michelle writes this. Replace the throw below, and remove the comment
     // marks around the parameter names above.
     throw std::logic_error("pick_cache_aware() is not written yet");
 }
 
 struct Choice {
-    int worker;
+    int worker;        // -1 if there is no worker left to try
     long estimate_ms;  // subtract this from pending_ms when the request ends
 };
 
 // Pick a worker and record the request as sent to it, all under one lock.
-Choice choose_worker(const std::vector<size_t>& hashes, int prompt_tokens, int output_tokens) {
+// `tried` marks the workers that already failed this request.
+Choice choose_worker(const std::vector<size_t>& hashes, int prompt_tokens, int output_tokens,
+                     const std::vector<bool>& tried) {
     std::lock_guard<std::mutex> lock(state_mutex);
+
+    std::vector<bool> allowed(NUM_WORKERS);
+    bool any_allowed = false;
+    for (int i = 0; i < NUM_WORKERS; i++) {
+        allowed[i] = workers[i].up && !tried[i];
+        any_allowed = any_allowed || allowed[i];
+    }
+    if (!any_allowed) {
+        return {-1, 0};
+    }
 
     int index;
     if (POLICY == "round_robin") {
-        index = pick_round_robin();
+        index = pick_round_robin(allowed);
     } else if (POLICY == "least_loaded") {
-        index = pick_least_loaded();
+        index = pick_least_loaded(allowed);
     } else {
-        index = pick_cache_aware(hashes, prompt_tokens);
+        index = pick_cache_aware(hashes, prompt_tokens, allowed);
     }
 
     // Estimate before saving the chunks, or the whole prompt would look cached.
@@ -185,9 +214,48 @@ Choice choose_worker(const std::vector<size_t>& hashes, int prompt_tokens, int o
     return {index, estimate_ms};
 }
 
-void finish_request(const Choice& choice) {
+// Remove the request from the worker's pending work. If the worker failed, also
+// stop using it and forget its chunks, since a restarted worker has an empty cache.
+void finish_request(const Choice& choice, bool failed) {
     std::lock_guard<std::mutex> lock(state_mutex);
-    workers[choice.worker].pending_ms -= choice.estimate_ms;
+    Worker& worker = workers[choice.worker];
+    worker.pending_ms -= choice.estimate_ms;
+    if (failed) {
+        worker.up = false;
+        worker.chunks.clear();
+        worker.chunk_position.clear();
+    }
+}
+
+// Runs in its own thread. Checks each failed worker about once a second and
+// starts using it again when /health passes.
+void check_failed_workers() {
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds(HEALTH_CHECK_SECONDS));
+        for (int i = 0; i < NUM_WORKERS; i++) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (workers[i].up) {
+                    continue;
+                }
+            }
+
+            // The lock is released here, so requests do not wait for this call.
+            httplib::Client client(WORKER_URLS[i]);
+            client.set_connection_timeout(HEALTH_CHECK_SECONDS);
+            client.set_read_timeout(HEALTH_CHECK_SECONDS);
+            httplib::Result result = client.Get("/health");
+            if (!result || result->status != 200) {
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                workers[i].up = true;
+            }
+            fprintf(stderr, "worker %d is back\n", i);
+        }
+    }
 }
 
 void handle_generate(const httplib::Request& request, httplib::Response& response) {
@@ -211,31 +279,40 @@ void handle_generate(const httplib::Request& request, httplib::Response& respons
 
     // Hash before taking the lock, so other requests do not wait for it.
     std::vector<size_t> hashes = hash_chunks(tokens);
-    Choice choice = choose_worker(hashes, tokens.size(), output_tokens);
 
-    // A Client sends one request at a time, so a shared one would make requests
-    // wait for each other here. Give each request its own.
-    httplib::Client client(WORKER_URLS[choice.worker]);
-    client.set_connection_timeout(CONNECT_TIMEOUT_SECONDS);
-    client.set_read_timeout(READ_TIMEOUT_SECONDS);
-    client.set_write_timeout(WRITE_TIMEOUT_SECONDS);
+    // Try workers until one answers. Each pass marks one more worker as tried, so
+    // this ends after at most NUM_WORKERS passes.
+    std::vector<bool> tried(NUM_WORKERS, false);
+    while (true) {
+        Choice choice = choose_worker(hashes, tokens.size(), output_tokens, tried);
+        if (choice.worker == -1) {
+            response.status = 502;  // Bad Gateway
+            response.set_content(R"({"error": "no worker responded"})", "application/json");
+            return;
+        }
 
-    httplib::Result result = client.Post("/generate", request.body, "application/json");
+        // A Client sends one request at a time, so a shared one would make requests
+        // wait for each other here. Give each request its own.
+        httplib::Client client(WORKER_URLS[choice.worker]);
+        client.set_connection_timeout(CONNECT_TIMEOUT_SECONDS);
+        client.set_read_timeout(READ_TIMEOUT_SECONDS);
+        client.set_write_timeout(WRITE_TIMEOUT_SECONDS);
 
-    // Post() reports a failure in `result`, so this line runs either way.
-    finish_request(choice);
+        httplib::Result result = client.Post("/generate", request.body, "application/json");
 
-    if (!result) {
+        // Post() reports a failure in `result`, so this line runs either way.
+        finish_request(choice, !result);
+
+        if (result) {
+            response.status = result->status;
+            response.set_content(result->body, "application/json");
+            return;
+        }
+
         std::string reason = httplib::to_string(result.error());
         fprintf(stderr, "worker %d failed: %s\n", choice.worker, reason.c_str());
-        nlohmann::json body = {{"error", "worker did not respond: " + reason}};
-        response.status = 502;  // Bad Gateway
-        response.set_content(body.dump(), "application/json");
-        return;
+        tried[choice.worker] = true;
     }
-
-    response.status = result->status;
-    response.set_content(result->body, "application/json");
 }
 
 void handle_health(const httplib::Request&, httplib::Response& response) {
@@ -273,6 +350,9 @@ int main() {
     server.Post("/generate", handle_generate);
     server.Get("/health", handle_health);
     server.Get("/stats", handle_stats);
+
+    // detach() lets the thread run on its own until the program exits.
+    std::thread(check_failed_workers).detach();
 
     printf("starting router on port %d with policy %s\n", ROUTER_PORT, POLICY.c_str());
     fflush(stdout);
