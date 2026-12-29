@@ -19,12 +19,6 @@
 #include <nlohmann/json.hpp>
 
 const int NUM_WORKERS = 4;
-const std::string WORKER_URLS[NUM_WORKERS] = {
-    "http://127.0.0.1:8001",
-    "http://127.0.0.1:8002",
-    "http://127.0.0.1:8003",
-    "http://127.0.0.1:8004",
-};
 const int ROUTER_PORT = 8000;
 const int CONNECT_TIMEOUT_SECONDS = 1;
 const int READ_TIMEOUT_SECONDS = 30;
@@ -40,7 +34,26 @@ std::string env_or(const char* name, const char* fallback) {
     return value ? value : fallback;
 }
 
+std::vector<std::string> split_commas(const std::string& text) {
+    std::istringstream stream(text);
+    std::vector<std::string> parts;
+    std::string part;
+    while (std::getline(stream, part, ',')) {
+        parts.push_back(part);
+    }
+    return parts;
+}
+
 const std::string POLICY = env_or("POLICY", "round_robin");
+
+// One address per worker, separated by commas. main() checks that there are 4.
+const std::vector<std::string> WORKER_URLS = split_commas(env_or(
+    "WORKER_URLS",
+    "http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003,http://127.0.0.1:8004"));
+
+// 127.0.0.1 accepts requests from this machine only. In a container that means only
+// from inside the container, so Kubernetes sets this to 0.0.0.0 (accept from anywhere).
+const std::string ROUTER_HOST = env_or("ROUTER_HOST", "127.0.0.1");
 
 // Same names and defaults as worker.py. Start the router and the workers with the
 // same values, or the router's estimates will be wrong.
@@ -346,6 +359,10 @@ int main() {
         fprintf(stderr, "unknown POLICY: %s\n", POLICY.c_str());
         return 1;
     }
+    if (WORKER_URLS.size() != NUM_WORKERS) {
+        fprintf(stderr, "WORKER_URLS must have %d addresses, got %zu\n", NUM_WORKERS, WORKER_URLS.size());
+        return 1;
+    }
 
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(HTTP_THREADS); };
@@ -366,7 +383,7 @@ int main() {
 
     printf("starting router on port %d with policy %s\n", ROUTER_PORT, POLICY.c_str());
     fflush(stdout);
-    if (!server.listen("127.0.0.1", ROUTER_PORT)) {
+    if (!server.listen(ROUTER_HOST, ROUTER_PORT)) {
         fprintf(stderr, "could not listen on port %d\n", ROUTER_PORT);
         return 1;
     }

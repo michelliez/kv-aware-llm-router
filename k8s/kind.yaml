@@ -1,0 +1,11 @@
+# A cluster with one node. A node is a machine that runs pods. In kind it is a
+# Docker container on this computer.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # Connects port 30080 on this computer to the router's NodePort inside the node.
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+        listenAddress: 127.0.0.1

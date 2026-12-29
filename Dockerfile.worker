@@ -1,0 +1,6 @@
+# The simulated worker. Versions match the ones used for the local experiments.
+FROM python:3.14-slim
+RUN pip install --no-cache-dir fastapi==0.139.0 uvicorn==0.51.0
+WORKDIR /app
+COPY worker.py .
+CMD ["uvicorn", "worker:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,11 @@
+# Stage 1 has the compiler and builds the router.
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake g++ git make
+WORKDIR /src
+COPY CMakeLists.txt router.cpp ./
+RUN cmake -S . -B build && cmake --build build
+
+# Stage 2 keeps only the finished program, so the image stays small.
+FROM debian:trixie-slim
+COPY --from=build /src/build/router /usr/local/bin/router
+CMD ["router"]

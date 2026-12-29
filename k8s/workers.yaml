@@ -1,0 +1,42 @@
+# A headless Service (clusterIP: None) gives each worker its own DNS name, such as
+# worker-0.worker, instead of one shared address that picks a worker for us.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker
+spec:
+  clusterIP: None
+  selector:
+    app: worker
+  ports:
+    - port: 8000
+---
+# A StatefulSet keeps 4 pods running, named worker-0 to worker-3. If one dies, its
+# replacement gets the same name, so the router's address list stays correct.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+spec:
+  serviceName: worker
+  replicas: 4
+  podManagementPolicy: Parallel # start all 4 at once, not one after another
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+        - name: worker
+          image: kv-router-worker:local
+          ports:
+            - containerPort: 8000
+          # The pod gets its DNS name only after this check passes.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 1
