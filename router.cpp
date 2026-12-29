@@ -166,11 +166,21 @@ int pick_least_loaded(const std::vector<bool>& allowed) {
 
 // Pick the worker with the lowest pending work + time for uncached tokens.
 // Skip any worker i where allowed[i] is false.
-int pick_cache_aware(const std::vector<size_t>& /*hashes*/, int /*prompt_tokens*/,
-                     const std::vector<bool>& /*allowed*/) {
-    // TODO: Michelle writes this. Replace the throw below, and remove the comment
-    // marks around the parameter names above.
-    throw std::logic_error("pick_cache_aware() is not written yet");
+int pick_cache_aware(const std::vector<size_t>& hashes, int prompt_tokens,
+                     const std::vector<bool>& allowed) {
+    int best = -1;
+    double best_ms = 0;
+    for (int i = 0; i < NUM_WORKERS; i++) {
+        if (!allowed[i]) {
+            continue;
+        }
+        double total_ms = workers[i].pending_ms + uncached_ms(workers[i], hashes, prompt_tokens);
+        if (best == -1 || total_ms < best_ms) {
+            best = i;
+            best_ms = total_ms;
+        }
+    }
+    return best;
 }
 
 struct Choice {
