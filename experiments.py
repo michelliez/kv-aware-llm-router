@@ -63,7 +63,6 @@ def wait_until_healthy(process, port):
 
 
 def run_once(policy, requests):
-    """Start 4 workers and a router, send the requests, then stop everything."""
     check_ports_free()
     processes = []
     try:
@@ -75,7 +74,8 @@ def run_once(policy, requests):
             wait_until_healthy(process, port)
 
         # The router starts last, so it never sees a worker that is not ready.
-        router = subprocess.Popen([FOLDER / "build" / "router"], env={**os.environ, "POLICY": policy})
+        router = subprocess.Popen([FOLDER / "build" / "router"],
+                                  env={**os.environ, "POLICY": policy})
         processes.append(router)
         wait_until_healthy(router, ROUTER_PORT)
 
@@ -99,7 +99,8 @@ def run_experiment(experiment, count, out):
         for policy in POLICIES:
             print(f"\nexperiment {experiment['number']}, seed {seed}, {policy}", flush=True)
             rows = run_once(policy, requests)
-            load_test.save_csv(rows, out / f"results_exp{experiment['number']}_{policy}_seed{seed}.csv")
+            csv_name = f"results_exp{experiment['number']}_{policy}_seed{seed}.csv"
+            load_test.save_csv(rows, out / csv_name)
             load_test.report(rows)
             if not any(row["ok"] for row in rows):
                 sys.exit("stopping, because there is nothing to report")
@@ -183,7 +184,8 @@ def main():
     tables = []
     for experiment in EXPERIMENTS:
         summaries = run_experiment(experiment, count, out)
-        draw_chart(experiment, summaries, count, args.quick, out / f"experiment{experiment['number']}.png")
+        chart_path = out / f"experiment{experiment['number']}.png"
+        draw_chart(experiment, summaries, count, args.quick, chart_path)
         tables.append((experiment, summaries))
 
     # Print both tables at the end, so they are not lost between the runs.

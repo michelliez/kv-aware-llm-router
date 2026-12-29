@@ -45,7 +45,6 @@ def hash_chunks(tokens):
 
 
 def count_cached(hashes):
-    """Count matching chunks from the start, stopping at the first miss."""
     count = 0
     for h in hashes:
         if h not in cache:
@@ -55,7 +54,6 @@ def count_cached(hashes):
 
 
 def save_chunks(hashes):
-    """Mark chunks as just used, then remove the least recently used ones."""
     # Go backwards so the first chunk ends up newest. Later chunks are useless
     # without the first one, so the end of a prompt should be removed first.
     for h in reversed(hashes):

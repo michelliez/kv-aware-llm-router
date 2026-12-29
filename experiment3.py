@@ -27,7 +27,7 @@ VICTIM = "worker-2"  # chosen before any run, and the same in every run
 
 
 def run_command(command):
-    """Run a command and return what it printed. Stop the script if it fails."""
+    """Return what the command printed. Stop the script if it fails."""
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         sys.exit(f"{' '.join(command)} failed:\n{result.stderr}")
@@ -138,12 +138,15 @@ def print_table(results):
     print(f"\nExperiment 3: SIGKILL {VICTIM} during traffic, cache_aware, simulated workers")
     print(f"{'seed':<8}{'requests':<12}{'failed':<10}{'retries':<10}recovery time")
     for r in results:
-        recovery = "did not recover before traffic ended" if r["recovery_s"] is None else f"{r['recovery_s']:.2f} s"
+        if r["recovery_s"] is None:
+            recovery = "did not recover before traffic ended"
+        else:
+            recovery = f"{r['recovery_s']:.2f} s"
         print(f"{r['seed']:<8}{r['requests']:<12}{r['failed']:<10}{r['retries']:<10}{recovery}")
 
     times = [r["recovery_s"] for r in results]
     if None not in times:
-        print(f"Median recovery time (lowest to highest): "
+        print("Median recovery time (lowest to highest): "
               f"{statistics.median(times):.2f} s ({min(times):.2f} to {max(times):.2f})")
 
 

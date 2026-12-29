@@ -30,11 +30,7 @@ COLUMNS = [
 
 
 def make_requests(count, seed, hot=False):
-    """Return a list of (request number, prefix number, prompt).
-
-    Prefixes are picked evenly, unless `hot` is true. Then most requests use prefix 0
-    and the rest are spread evenly over the others.
-    """
+    """Return a list of (request number, prefix number, prompt)."""
     rng = random.Random(seed)
     requests = []
     for i in range(count):
@@ -51,7 +47,6 @@ def make_requests(count, seed, hot=False):
 
 
 async def send(http, url, number, prefix, prompt):
-    """Send one request and return its CSV row."""
     row = {"request": number, "prefix": prefix, "ok": False}
     body = {"prompt": prompt, "output_tokens": OUTPUT_TOKENS}
     start = time.perf_counter()
@@ -71,14 +66,12 @@ async def send(http, url, number, prefix, prompt):
 
 
 async def client(http, url, remaining, rows):
-    """Send one request at a time until none remain."""
     # All clients share `remaining`, so each request is taken exactly once.
     for number, prefix, prompt in remaining:
         rows.append(await send(http, url, number, prefix, prompt))
 
 
 async def run(url, requests, concurrency):
-    """Send every request, with at most `concurrency` in progress at once."""
     remaining = iter(requests)
     rows = []
     # httpx allows 100 connections by default. Allow one per client, so no

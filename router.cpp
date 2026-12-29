@@ -46,7 +46,6 @@ std::vector<std::string> split_commas(const std::string& text) {
 
 const std::string POLICY = env_or("POLICY", "round_robin");
 
-// One address per worker, separated by commas. main() checks that there are 4.
 const std::vector<std::string> WORKER_URLS = split_commas(env_or(
     "WORKER_URLS",
     "http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003,http://127.0.0.1:8004"));
@@ -64,9 +63,7 @@ const double DECODE_MS_PER_TOKEN = std::stod(env_or("DECODE_MS_PER_TOKEN", "10")
 
 // What the router knows about one worker.
 struct Worker {
-    // Set to false when a request fails, and back to true when /health passes.
     bool up = true;
-
     int requests_sent = 0;
 
     // Estimated time for all requests sent but not finished. Whole milliseconds,
@@ -114,7 +111,6 @@ std::vector<size_t> hash_chunks(const std::vector<std::string>& tokens) {
 // The functions from here to pick_cache_aware() use `workers` or `next_worker`.
 // Hold state_mutex before calling them.
 
-// Count matching chunks from the start, stopping at the first miss.
 int count_cached(const Worker& worker, const std::vector<size_t>& hashes) {
     int count = 0;
     for (size_t hash : hashes) {
@@ -126,8 +122,7 @@ int count_cached(const Worker& worker, const std::vector<size_t>& hashes) {
     return count;
 }
 
-// Mark chunks as just used, then remove the least recently used ones. This must
-// do the same thing as save_chunks() in worker.py.
+// Must do the same thing as save_chunks() in worker.py.
 void save_chunks(Worker& worker, const std::vector<size_t>& hashes) {
     // Go backwards so the first chunk ends up newest, as the worker does.
     for (size_t i = hashes.size(); i > 0; i--) {
@@ -145,15 +140,12 @@ void save_chunks(Worker& worker, const std::vector<size_t>& hashes) {
     }
 }
 
-// Estimated time for this worker to process the tokens it has not cached.
 double uncached_ms(const Worker& worker, const std::vector<size_t>& hashes, int prompt_tokens) {
     int cached_tokens = count_cached(worker, hashes) * CHUNK_TOKENS;
     return (prompt_tokens - cached_tokens) * PREFILL_MS_PER_TOKEN;
 }
 
-// Each pick function gets `allowed`, which says which workers it may pick.
-// choose_worker() makes sure at least one is allowed.
-
+// choose_worker() makes sure at least one worker is allowed, so this loop ends.
 int pick_round_robin(const std::vector<bool>& allowed) {
     while (!allowed[next_worker]) {
         next_worker = (next_worker + 1) % NUM_WORKERS;
@@ -163,7 +155,6 @@ int pick_round_robin(const std::vector<bool>& allowed) {
     return worker;
 }
 
-// Pick the worker with the least pending work. The lowest number wins a tie.
 int pick_least_loaded(const std::vector<bool>& allowed) {
     int best = -1;
     for (int i = 0; i < NUM_WORKERS; i++) {
@@ -177,8 +168,6 @@ int pick_least_loaded(const std::vector<bool>& allowed) {
     return best;
 }
 
-// Pick the worker with the lowest pending work + time for uncached tokens.
-// Skip any worker i where allowed[i] is false.
 int pick_cache_aware(const std::vector<size_t>& hashes, int prompt_tokens,
                      const std::vector<bool>& allowed) {
     int best = -1;
@@ -201,8 +190,8 @@ struct Choice {
     long estimate_ms;  // subtract this from pending_ms when the request ends
 };
 
-// Pick a worker and record the request as sent to it, all under one lock.
-// `tried` marks the workers that already failed this request.
+// Picks a worker and records the request under one lock, so the next request
+// already sees this one as pending work.
 Choice choose_worker(const std::vector<size_t>& hashes, int prompt_tokens, int output_tokens,
                      const std::vector<bool>& tried) {
     std::lock_guard<std::mutex> lock(state_mutex);
@@ -237,8 +226,7 @@ Choice choose_worker(const std::vector<size_t>& hashes, int prompt_tokens, int o
     return {index, estimate_ms};
 }
 
-// Remove the request from the worker's pending work. If the worker failed, also
-// stop using it and forget its chunks, since a restarted worker has an empty cache.
+// A failed worker's chunks are cleared, since a restarted worker has an empty cache.
 void finish_request(const Choice& choice, bool failed) {
     std::lock_guard<std::mutex> lock(state_mutex);
     Worker& worker = workers[choice.worker];
@@ -250,8 +238,7 @@ void finish_request(const Choice& choice, bool failed) {
     }
 }
 
-// Runs in its own thread. Checks each failed worker about once a second and
-// starts using it again when /health passes.
+// Runs in its own thread, started by main().
 void check_failed_workers() {
     while (true) {
         std::this_thread::sleep_for(std::chrono::seconds(HEALTH_CHECK_SECONDS));
@@ -303,8 +290,7 @@ void handle_generate(const httplib::Request& request, httplib::Response& respons
     // Hash before taking the lock, so other requests do not wait for it.
     std::vector<size_t> hashes = hash_chunks(tokens);
 
-    // Try workers until one answers. Each pass marks one more worker as tried, so
-    // this ends after at most NUM_WORKERS passes.
+    // Each failed pass marks one more worker as tried, so this loop always ends.
     std::vector<bool> tried(NUM_WORKERS, false);
     while (true) {
         Choice choice = choose_worker(hashes, tokens.size(), output_tokens, tried);
