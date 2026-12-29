@@ -44,7 +44,9 @@ A fake LLM server. It sleeps instead of running a model.
 
 ## 4. Experiments
 
-Experiments 1 and 2 use 1,000 requests and 8 clients.
+Experiments 1 and 2 use 1,000 requests and 8 clients. Run each policy 3 times, one run
+at a time, with the same 3 seeds for every policy. Report the median of the 3 runs and
+show the lowest and highest.
 
 1. **Shared prompts.** Requests are spread over 32 shared prefixes of 16 chunks each, so
    they do not all fit in one worker's cache but do fit across four. Each request has

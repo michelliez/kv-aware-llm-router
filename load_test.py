@@ -11,12 +11,15 @@ import httpx
 
 CHUNK_TOKENS = 64
 
-# Experiment 1 in SCOPE.md.
+# Experiments 1 and 2 in SCOPE.md.
 PREFIXES = 32
 PREFIX_TOKENS = 16 * CHUNK_TOKENS
 UNIQUE_TOKENS = 64
 OUTPUT_TOKENS = 20
 PROMPT_TOKENS = PREFIX_TOKENS + UNIQUE_TOKENS
+
+# Experiment 2 only: this share of requests uses prefix 0.
+HOT_SHARE = 0.8
 
 TIMEOUT_SECONDS = 60
 
@@ -26,12 +29,21 @@ COLUMNS = [
 ]
 
 
-def make_requests(count, seed):
-    """Return a list of (request number, prefix number, prompt)."""
+def make_requests(count, seed, hot=False):
+    """Return a list of (request number, prefix number, prompt).
+
+    Prefixes are picked evenly, unless `hot` is true. Then most requests use prefix 0
+    and the rest are spread evenly over the others.
+    """
     rng = random.Random(seed)
     requests = []
     for i in range(count):
-        prefix = rng.randrange(PREFIXES)
+        if not hot:
+            prefix = rng.randrange(PREFIXES)
+        elif rng.random() < HOT_SHARE:
+            prefix = 0
+        else:
+            prefix = rng.randrange(1, PREFIXES)
         words = [f"p{prefix}w{j}" for j in range(PREFIX_TOKENS)]
         words += [f"r{i}w{j}" for j in range(UNIQUE_TOKENS)]
         requests.append((i, prefix, " ".join(words)))
@@ -83,17 +95,36 @@ def percentile(values, p):
     return sorted(values)[math.ceil(len(values) * p / 100) - 1]
 
 
-def report(rows):
+def summarize(rows):
+    """Return the numbers we report for one run. At least one request must be ok."""
     good = [row for row in rows if row["ok"]]
-    print(f"requests:       {len(rows)}")
-    print(f"failed:         {len(rows) - len(good)}")
-    if not good:
-        return
     ttfts = [row["ttft_ms"] for row in good]
     cached = sum(row["cached_tokens"] for row in good)
-    print(f"p50 TTFT:       {percentile(ttfts, 50):.0f} ms")
-    print(f"p99 TTFT:       {percentile(ttfts, 99):.0f} ms")
-    print(f"cache hit rate: {cached / (len(good) * PROMPT_TOKENS):.1%}")
+    return {
+        "p50_ms": percentile(ttfts, 50),
+        "p99_ms": percentile(ttfts, 99),
+        "hit_rate": cached / (len(good) * PROMPT_TOKENS),
+        "failed": len(rows) - len(good),
+    }
+
+
+def save_csv(rows, path):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def report(rows):
+    print(f"requests:       {len(rows)}")
+    if not any(row["ok"] for row in rows):
+        print("every request failed")
+        return
+    summary = summarize(rows)
+    print(f"failed:         {summary['failed']}")
+    print(f"p50 TTFT:       {summary['p50_ms']:.0f} ms")
+    print(f"p99 TTFT:       {summary['p99_ms']:.0f} ms")
+    print(f"cache hit rate: {summary['hit_rate']:.1%}")
 
 
 def main():
@@ -102,16 +133,14 @@ def main():
     parser.add_argument("--requests", type=int, default=200)
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--hot", action="store_true", help="send 80%% of requests to one prefix")
     parser.add_argument("--out", default="results.csv")
     args = parser.parse_args()
 
-    requests = make_requests(args.requests, args.seed)
+    requests = make_requests(args.requests, args.seed, args.hot)
     rows = asyncio.run(run(args.url, requests, args.concurrency))
 
-    with open(args.out, "w", newline="") as f:
-        writer = csv.DictWriter(f, COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
+    save_csv(rows, args.out)
     report(rows)
 
 
