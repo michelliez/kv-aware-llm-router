@@ -39,7 +39,11 @@ def kubectl(*args):
 
 
 def restart_everything():
-    """Give every worker an empty cache and the router empty lists and counters."""
+    """Replace every pod, so caches, router lists, and counters all start empty.
+
+    New pods also start with no crashes on record. Kubernetes waits longer before each
+    restart of a pod that keeps crashing, so reusing pods would slow down later runs.
+    """
     # Workers first, so the new router never sees a worker that is not ready.
     for name in ["statefulset/worker", "deployment/router"]:
         kubectl("rollout", "restart", name)
@@ -54,57 +58,70 @@ def requests_sent():
     return sum(httpx.get(ROUTER_URL + "/stats").json()["requests_sent"])
 
 
-def pod_id():
-    """Return the victim pod's unique ID. Its replacement has the same name but a new ID."""
-    return kubectl("get", "pod", VICTIM, "--output=jsonpath={.metadata.uid}")
+def kill_victim():
+    """Kill the worker process with SIGKILL and return the time just before, in seconds.
 
-
-def delete_victim():
-    """Force-delete the pod and return the time just before, in seconds.
-
-    This runs inside the node, so the time comes from the same clock as the worker's log.
+    This runs inside the node, for two reasons. Linux ignores a SIGKILL sent to a
+    container's main process from inside that container. Also, the time then comes from
+    the same clock as the worker's log.
     """
-    delete = (f"kubectl --kubeconfig /etc/kubernetes/admin.conf delete pod {VICTIM} "
-              "--force --grace-period=0 --wait=false")
-    output = run_command(["docker", "exec", NODE, "sh", "-c", f"date +%s.%N && {delete}"])
-    return float(output.splitlines()[0])
+    script = f"""
+        set -e
+        container=$(crictl ps --quiet --label io.kubernetes.pod.name={VICTIM})
+        pid=$(crictl inspect --output go-template --template '{{{{.info.pid}}}}' "$container")
+        date +%s.%N
+        kill -KILL "$pid"
+    """
+    return float(run_command(["docker", "exec", NODE, "sh", "-c", script]))
+
+
+def check_killed_instantly():
+    """Stop the script if the old worker had a chance to finish its requests."""
+    exit_code = kubectl("get", "pod", VICTIM, "--output=jsonpath="
+                        "{.status.containerStatuses[0].lastState.terminated.exitCode}")
+    if exit_code != "137":  # 128 + 9, and 9 is SIGKILL
+        sys.exit(f"{VICTIM} ended with exit code {exit_code}, not 137, so this run is not valid")
+    # When uvicorn is asked to stop, it logs this line and then finishes its open requests.
+    if "Shutting down" in kubectl("logs", VICTIM, "--previous"):
+        sys.exit(f"{VICTIM} shut down politely, so this run is not valid")
 
 
 def first_completed_request():
-    """Return when the new pod completed its first request, or None if it never did."""
+    """Return when the restarted worker completed its first request, or None if it never did."""
     # uvicorn logs a request when its response is sent, which is when it completes.
+    # Without --previous, this is only the log since the restart.
     for line in kubectl("logs", VICTIM, "--timestamps").splitlines():
         if '"POST /generate' in line and line.endswith("200 OK"):
             return datetime.fromisoformat(line.split()[0]).timestamp()
     return None
 
 
-async def send_and_delete(requests):
-    """Send all requests, and delete the victim after a quarter of them were sent."""
+async def send_and_kill(requests):
+    """Send all requests, and kill the victim after a quarter of them were sent."""
     traffic = asyncio.create_task(load_test.run(ROUTER_URL, requests, CONCURRENCY))
     # to_thread() runs a normal blocking function without pausing the traffic.
     while await asyncio.to_thread(requests_sent) < len(requests) / 4:
         await asyncio.sleep(0.1)
-    deleted_at = await asyncio.to_thread(delete_victim)
-    return await traffic, deleted_at
+    killed_at = await asyncio.to_thread(kill_victim)
+    return await traffic, killed_at
 
 
 def run_once(seed, count, out):
     restart_everything()
     if requests_sent() != 0:
         sys.exit("something else is sending requests to the router")
-    old_id = pod_id()
 
     requests = load_test.make_requests(count, seed)
-    rows, deleted_at = asyncio.run(send_and_delete(requests))
+    rows, killed_at = asyncio.run(send_and_kill(requests))
     load_test.save_csv(rows, out / f"results_exp3_seed{seed}.csv")
 
     # Every send after a request's first one is a retry.
     retries = requests_sent() - count
 
-    kubectl("rollout", "status", "statefulset/worker", "--timeout=120s")
-    if pod_id() == old_id:
-        sys.exit(f"{VICTIM} was not replaced, so this run is not valid")
+    # Exactly 1 restart: the one we caused.
+    kubectl("wait", f"pod/{VICTIM}", "--timeout=120s",
+            "--for=jsonpath={.status.containerStatuses[0].restartCount}=1")
+    check_killed_instantly()
     completed_at = first_completed_request()
 
     return {
@@ -112,13 +129,13 @@ def run_once(seed, count, out):
         "requests": count,
         "failed": sum(not row["ok"] for row in rows),
         "retries": retries,
-        # Empty if the traffic ended before the new worker completed a request.
-        "recovery_s": None if completed_at is None else round(completed_at - deleted_at, 2),
+        # Empty if the traffic ended before the restarted worker completed a request.
+        "recovery_s": None if completed_at is None else round(completed_at - killed_at, 2),
     }
 
 
 def print_table(results):
-    print(f"\nExperiment 3: force-delete {VICTIM} during traffic, cache_aware, simulated workers")
+    print(f"\nExperiment 3: SIGKILL {VICTIM} during traffic, cache_aware, simulated workers")
     print(f"{'seed':<8}{'requests':<12}{'failed':<10}{'retries':<10}recovery time")
     for r in results:
         recovery = "did not recover before traffic ended" if r["recovery_s"] is None else f"{r['recovery_s']:.2f} s"

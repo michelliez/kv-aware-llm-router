@@ -53,8 +53,13 @@ show the lowest and highest.
    64 unique words after the prefix and asks for 20 output tokens. All three policies.
 2. **One hot prompt.** 80% of requests use one prefix and the other 20% are spread
    over the other 31. All three policies.
-3. **Worker failure.** Kill one worker during traffic on kind. `cache_aware` only.
-   Report failed requests and recovery time.
+3. **Worker failure.** Kill one worker process with SIGKILL during traffic on kind, so it
+   gets no chance to finish its requests. `cache_aware` only. Every run starts with fresh
+   pods. Report failed requests and recovery time. Recovery time is from the kill until
+   that worker completes its first new request.
+
+`run_all.sh` runs experiments 1 and 2, starts the cluster, runs experiment 3, and deletes
+the cluster. `--quick` sends fewer requests, to test the scripts.
 
 ## 5. Kubernetes
 
@@ -91,6 +96,6 @@ cloud hosting, more routing policies, more experiments.
 
 ## Done
 
-- One command starts it and one command runs the experiments.
+- One command starts it (`up.sh`) and one command runs the experiments (`run_all.sh`).
 - The README has results from all three experiments.
 - Then stop. The project is finished.
