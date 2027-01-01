@@ -1,4 +1,5 @@
-# The simulated worker. Versions match the ones used for the local experiments.
+# The simulated worker. These versions were used for experiment 3. Experiments 1 and 2
+# used the versions in requirements.txt.
 FROM python:3.14-slim
 RUN pip install --no-cache-dir fastapi==0.139.0 uvicorn==0.51.0
 WORKDIR /app
